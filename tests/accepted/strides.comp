@@ -1,0 +1,35 @@
+#version 460
+
+layout(local_size_x = 1) in;
+
+// Arrays and matrices whose stride is larger than their element's C++ size, so that each element is a spvbind::Padded
+// with the padding after it: vec3 elements and mat3 columns (12 bytes, 16 apart), the rows of a row_major matrix, a
+// struct whose std430 size is rounded up to its alignment, matrices in an array, doubles, and an array of arrays.
+struct Tail
+{
+    vec4 a;
+    float b;
+};
+
+layout(push_constant) uniform Strides
+{
+    vec3 points[2];
+    mat3 basis;
+    layout(row_major) mat3x2 skew;
+    Tail tails[2];
+    mat3 bases[2];
+    dvec3 fine[2];
+    vec3 grid[2][3];
+    float last;
+};
+
+layout(set = 0, binding = 0) buffer Out
+{
+    uint words[];
+};
+
+void main()
+{
+    words[0] = uint(points[1].z + basis[2][1] + skew[2][1] + tails[1].b + bases[1][2][2] + float(fine[1].z) +
+        grid[1][2].z + last);
+}

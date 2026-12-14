@@ -1,0 +1,1 @@
+member 0 of S: a row-major matrix of 2 rows of 3 components with MatrixStride 14; the stride must be at least the size of a row and a multiple of the size of a component

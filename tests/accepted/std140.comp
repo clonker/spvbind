@@ -1,0 +1,31 @@
+#version 460
+
+layout(local_size_x = 1) in;
+
+// std140 rounds the stride of every array and matrix up to 16, so that scalars, vec2 columns and a 12 byte struct get
+// padding after them too.
+struct Range
+{
+    float lo;
+    float hi;
+    uint steps;
+};
+
+layout(push_constant, std140) uniform Std140
+{
+    float weights[3];
+    mat2 rotation;
+    Range ranges[2];
+    ivec2 cells[2];
+    float last;
+};
+
+layout(set = 0, binding = 0) buffer Out
+{
+    uint words[];
+};
+
+void main()
+{
+    words[0] = uint(weights[2] + rotation[1][1] + ranges[1].hi + float(cells[1].y) + last);
+}
