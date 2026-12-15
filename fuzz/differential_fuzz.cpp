@@ -5,8 +5,8 @@
 //
 // The property: if spvbind accepts a module, SPIRV-Reflect accepts it and prints the same scalars. A crash of
 // SPIRV-Reflect is caught by the sanitizers. A failing input is written to SPVBIND_FUZZ_FINDINGS (or fuzz/findings)
-// as a .spv with both outputs, besides FuzzTest's own reproducer; so is every module the bytes target saw SPIRV-Reflect
-// reject, as `rejected-<hash>.spv`, to be classified with spirv-val (differential.py does that automatically).
+// as a .spv with both outputs, besides FuzzTest's own reproducer. The bytes target fails on nothing but a crash: what
+// would be a failure elsewhere it records (`Records`), a few modules of each kind, to be classified with spirv-val.
 
 #include "oracle.hpp"
 #include "reflect_locations.hpp"
@@ -15,10 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -34,7 +38,17 @@ namespace {
 
 using spvbind_fuzz::oracleLocations;
 using spvbind_fuzz::oracleRejected;
+using spvbind_fuzz::oracleSkipped;
 using spvbind_fuzz::reflectLocations;
+
+// The most scalars a module may have to be compared. A module of a few hundred bytes can declare billions (one mutated
+// array length, or arrays of structs nested a few deep), and listing them takes minutes and gigabytes on both sides,
+// which ends a FuzzTest run on its time or memory limit. Over the budget spvbind counts the scalars instead of listing
+// them, SPIRV-Reflect's walk stops, and the module is skipped; SPIRV-Reflect still parses it in full, which is where it
+// crashes. At 100,000 a module costs at most about half a second in fuzzing mode with AddressSanitizer (2 to 4
+// microseconds a scalar for both sides and the comparison), and the structured target skips under 0.1% of the modules
+// spvbind accepts.
+constexpr std::uint64_t kScalarBudget = 100000;
 
 std::vector<std::string> sortedLines(const std::string& text) {
     std::vector<std::string> lines;
@@ -60,39 +74,153 @@ std::string digest(const std::string& data) {
     return buffer;
 }
 
-void saveFinding(const std::string& module, const std::string& oracle, const std::string& reflect,
-                 const char* kind = "mismatch") {
+/// Saves the module and both outputs as `<name>-<hash>.spv`, `.spvbind.txt` and `.reflect.txt`, unless the module is
+/// there already; whether it was not.
+bool saveFinding(const std::string& module, const std::string& oracle, const std::string& reflect,
+                 const std::string& name = "mismatch") {
     const char* env = std::getenv("SPVBIND_FUZZ_FINDINGS");
     std::filesystem::path dir = env ? env : SPVBIND_FUZZ_FINDINGS_DEFAULT;
     dir /= "fuzztest";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    std::string name = std::string(kind) + '-' + digest(module);
-    std::ofstream(dir / (name + ".spv"), std::ios::binary) << module;
-    std::ofstream(dir / (name + ".spvbind.txt")) << oracle;
-    std::ofstream(dir / (name + ".reflect.txt")) << reflect;
-    std::fprintf(stderr, "finding saved as %s\n", (dir / (name + ".spv")).c_str());
+    const std::filesystem::path spv = dir / (name + '-' + digest(module) + ".spv");
+    if (std::filesystem::exists(spv, ec)) return false;
+    std::ofstream(spv, std::ios::binary) << module;
+    std::ofstream(std::filesystem::path(spv).replace_extension(".spvbind.txt")) << oracle;
+    std::ofstream(std::filesystem::path(spv).replace_extension(".reflect.txt")) << reflect;
+    std::fprintf(stderr, "finding saved as %s\n", spv.c_str());
+    return true;
 }
 
-/// The property, for a module given as bytes. SPIRV-Reflect rejecting a module spvbind accepts is a failure if
-/// `rejectionFails`; the bytes target only records it, because it mostly happens on invalid SPIR-V (a decoration of an
-/// undefined id, a member index past the end), which spvbind ignores and which only spirv-val can tell apart here, and
-/// FuzzTest ends at the first failure.
-void check(const std::string& module, bool rejectionFails) {
+/// What the bytes target records instead of failing, grouped by kind and a signature of the disagreement: the first
+/// `kKeep` modules of a group are saved, every one counted, so that a common kind (thousands a minute) leaves a few
+/// files and does not crowd out a rare one. Past `kMaxGroups` groups a new one is counted only, which bounds the files
+/// at `kMaxGroups * kKeep` modules. The tally goes to stderr when the process ends.
+class Records {
+public:
+    static constexpr unsigned kKeep = 3, kMaxGroups = 100;
+
+    void add(const std::string& group, const std::string& module, const std::string& oracle,
+             const std::string& reflect) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = groups_.find(group);
+        if (it == groups_.end()) it = groups_.emplace(group, Group{0, 0, groups_.size() < kMaxGroups}).first;
+        Group& g = it->second;
+        ++g.seen;
+        if (g.saved && g.kept < kKeep && saveFinding(module, oracle, reflect, group)) ++g.kept;
+    }
+    void skip() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++skipped_;
+    }
+    ~Records() {
+        if (groups_.empty() && skipped_ == 0) return;
+        std::fprintf(stderr, "records (times seen, modules saved):\n");
+        for (const auto& [name, g] : groups_)
+            std::fprintf(stderr, "  %-60s %10llu %3u\n", name.c_str(), (unsigned long long)g.seen, g.kept);
+        std::fprintf(stderr, "skipped over the scalar budget: %llu\n", (unsigned long long)skipped_);
+    }
+
+private:
+    struct Group {
+        std::uint64_t seen;
+        unsigned kept;
+        bool saved;  // false past kMaxGroups: counted only
+    };
+    std::mutex mutex_;
+    std::map<std::string, Group> groups_;
+    std::uint64_t skipped_ = 0;
+};
+Records records;
+
+/// The group of a rejection: SPIRV-Reflect's result code, and whether it came from enumerating the push constant
+/// blocks rather than from parsing the module: `rejected-result5`, `rejected-result5-enumerating`.
+std::string rejectionGroup(const std::string& error) {
+    std::string code;
+    for (char c : error)
+        if (std::isdigit((unsigned char)c)) code += c;
+    return "rejected-result" + code + (error.find("enumerating") != std::string::npos ? "-enumerating" : "");
+}
+
+/// The signature of a disagreement: the columns whose values differ between the two outputs, taken as multisets (`id`,
+/// `struct`, `index`, `name`, `offset`, `scalar`), after `count` if the number of lines does, then what SPIRV-Reflect
+/// printed as `unsupported` first, if anything: `scalar+unsupported-0x00000002` for a member it sees as a bool.
+std::string disagreementSignature(const std::vector<std::string>& expected, const std::vector<std::string>& actual) {
+    static const char* const kColumns[] = {"id", "struct", "index", "name", "offset", "scalar"};
+    auto column = [](const std::vector<std::string>& lines, size_t c) {
+        std::vector<std::string> values;
+        for (const auto& line : lines) {
+            size_t start = 0;
+            for (size_t i = 0; i < c && start != std::string::npos; ++i)
+                if ((start = line.find('\t', start)) != std::string::npos) ++start;
+            values.push_back(start == std::string::npos ? "" : line.substr(start, line.find('\t', start) - start));
+        }
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    std::vector<std::string> parts;
+    if (expected.size() != actual.size()) parts.push_back("count");
+    for (size_t c = 0; c < 6; ++c)
+        if (column(expected, c) != column(actual, c)) parts.push_back(kColumns[c]);
+    for (const auto& line : actual) {
+        const size_t u = line.find("\tunsupported ");
+        if (u == std::string::npos) continue;
+        std::string what = line.substr(u + 13, line.find(' ', u + 13) - (u + 13));  // flags=0x... or matrix
+        if (what.compare(0, 6, "flags=") == 0) what.erase(0, 6);
+        parts.push_back("unsupported-" + what);
+        break;
+    }
+    std::string signature;
+    for (const auto& p : parts) signature += (signature.empty() ? "" : "+") + p;
+    return signature;
+}
+
+/// The property, for a module given as bytes. If `strict`, SPIRV-Reflect rejecting a module spvbind accepts, listing
+/// different scalars, contradicting its own offsets or alone being over the budget is a failure. Otherwise, for the
+/// bytes target, it is recorded (`Records`) and the run goes on: on arbitrary bytes it almost always means invalid
+/// SPIR-V that the two read differently (a decoration of an undefined id, a result id defined twice), which only
+/// spirv-val can tell apart, and FuzzTest ends at the first failure; so only a crash, a sanitizer report or the time
+/// limit ends a run there. A module with more scalars than `kScalarBudget` is skipped.
+void check(const std::string& module, bool strict) {
     // A crash leaves no time to save the module; with SPVBIND_FUZZ_DUMP=<file>, replaying FuzzTest's reproducer writes
     // it as a .spv before SPIRV-Reflect sees it.
     if (const char* dump = std::getenv("SPVBIND_FUZZ_DUMP")) std::ofstream(dump, std::ios::binary) << module;
-    std::string oracle = oracleLocations(module.data(), module.size());
-    auto r = reflectLocations(module.data(), module.size());  // always: a crash here is a finding by itself
-    if (oracleRejected(oracle)) return;                       // the oracle is silent
-    if (!r.ok) {
-        saveFinding(module, oracle, r.text, "rejected");
-        if (rejectionFails) FAIL() << "spvbind accepted the module, SPIRV-Reflect rejected it: " << r.text;
+    std::string oracle = oracleLocations(module.data(), module.size(), kScalarBudget);
+    auto r = reflectLocations(module.data(), module.size(), kScalarBudget);  // always: a crash is a finding by itself
+    if (oracleRejected(oracle)) return;                                       // the oracle is silent
+    if (oracleSkipped(oracle)) {
+        records.skip();
+        std::fprintf(stderr, "skipped, spvbind counts %s\n", oracle.c_str() + 6);
         return;
+    }
+    if (!r.ok) {
+        if (!strict) {
+            records.add(rejectionGroup(r.text), module, oracle, r.text);
+            return;
+        }
+        saveFinding(module, oracle, r.text, "rejected");
+        FAIL() << "spvbind accepted the module, SPIRV-Reflect rejected it: " << r.text;
     }
     auto expected = sortedLines(oracle);
     auto actual = sortedLines(r.text);
+    if (r.overBudget) {
+        // Not a skip: spvbind lists no more than the budget and SPIRV-Reflect more, so they disagree. (SPIRV-Reflect's
+        // walk also counts a member or element it prints nothing for, but where it sees the types spvbind accepted,
+        // there is none.)
+        if (!strict) {
+            records.add("over-budget", module, oracle, r.text);
+            return;
+        }
+        saveFinding(module, oracle, r.text);
+        ADD_FAILURE() << "spvbind lists " << expected.size() << " scalars, SPIRV-Reflect more than " << kScalarBudget;
+        return;
+    }
     if (r.inconsistent || expected != actual) {
+        if (!strict) {
+            records.add(std::string(r.inconsistent ? "inconsistent-" : "mismatch-") +
+                            disagreementSignature(expected, actual), module, oracle, r.text);
+            return;
+        }
         saveFinding(module, oracle, r.text);
         if (r.inconsistent) ADD_FAILURE() << "SPIRV-Reflect contradicts itself:\n" << r.text;
         EXPECT_EQ(expected, actual) << "spvbind:\n" << join(expected) << "SPIRV-Reflect:\n" << join(actual);
@@ -103,7 +231,7 @@ void check(const std::string& module, bool rejectionFails) {
 
 std::vector<std::tuple<std::string>> seeds() { return fuzztest::ReadFilesFromDirectory(SPVBIND_FUZZ_SEEDS); }
 
-void OracleAgreesOnBytes(const std::string& module) { check(module, /*rejectionFails=*/false); }
+void OracleAgreesOnBytes(const std::string& module) { check(module, /*strict=*/false); }
 FUZZ_TEST(Differential, OracleAgreesOnBytes).WithDomains(fuzztest::Arbitrary<std::string>()).WithSeeds(seeds);
 
 // --- Random interfaces, written as SPIR-V word by word ---------------------------------------------------------------
@@ -187,6 +315,12 @@ Words literal(const std::string& s) {
     return w;
 }
 uint32_t alignUp(uint32_t n, uint32_t a) { return (n + a - 1) / a * a; }
+std::string bytesOf(const Words& words) {
+    std::string bytes(words.size() * 4, '\0');
+    for (size_t i = 0; i < words.size(); ++i)
+        for (int b = 0; b < 4; ++b) bytes[4 * i + b] = (char)(words[i] >> (8 * b));
+    return bytes;
+}
 
 struct Lcg {
     uint32_t state;
@@ -381,11 +515,7 @@ std::string encode(const Interface& interface) {
     append(words, op(OpLabel, {id(label)}));
     append(words, op(OpReturn, {}));
     append(words, op(OpFunctionEnd, {}));
-
-    std::string bytes(words.size() * 4, '\0');
-    for (size_t i = 0; i < words.size(); ++i)
-        for (int b = 0; b < 4; ++b) bytes[4 * i + b] = (char)(words[i] >> (8 * b));
-    return bytes;
+    return bytesOf(words);
 }
 
 auto InterfaceDomain() {
@@ -396,36 +526,97 @@ auto InterfaceDomain() {
                                Arbitrary<uint16_t>());
 }
 
-void OracleAgreesOnInterfaces(const Interface& interface) { check(encode(interface), /*rejectionFails=*/true); }
+void OracleAgreesOnInterfaces(const Interface& interface) { check(encode(interface), /*strict=*/true); }
 FUZZ_TEST(Differential, OracleAgreesOnInterfaces).WithDomains(InterfaceDomain());
 
-// The encoder itself: with the plain flags, no arrays and no matrices of three-component vectors (a `vec3[N]` or a
-// `mat3` has a padded stride, which spvbind rejects), every interface is a module spvbind accepts.
+// The encoder itself: with the plain flags, every interface is a module spvbind accepts, including those with padded
+// strides (a `vec3[N]`, a `mat3`, an array of a struct with tail padding), whose elements spvbind wraps in a `Padded`.
 void PlainInterfacesAreAccepted(const Interface& interface) {
     Interface plain = interface;
     plain.flags &= (uint8_t)(kFlagAnonymous | kFlagSecondVariable | kFlagDecoy | kFlagShuffle);
-    for (auto& s : plain.structs)
-        for (auto& m : s.members) {
-            m.length = 0;
-            if (m.kind >= 40 && m.kind < 76) {
-                MatrixKind mk = matrixOf(m.kind);
-                if ((mk.rowMajor ? mk.columns : mk.rows) == 3) m.kind %= 10;
-            }
-        }
     std::string module = encode(plain);
-    std::string oracle = oracleLocations(module.data(), module.size());
+    std::string oracle = oracleLocations(module.data(), module.size(), kScalarBudget);
     EXPECT_FALSE(oracleRejected(oracle)) << oracle;
 }
 FUZZ_TEST(Encoder, PlainInterfacesAreAccepted).WithDomains(InterfaceDomain());
 
-TEST(Oracle, AgreesWithTheExample) {
+std::string example() {
     std::ifstream file(std::string(SPVBIND_FUZZ_SEEDS) + "/params.spv", std::ios::binary);
-    ASSERT_TRUE(file.good()) << "no params.spv among the seeds";
-    std::string module((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    std::string oracle = oracleLocations(module.data(), module.size());
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+TEST(Oracle, AgreesWithTheExample) {
+    std::string module = example();
+    ASSERT_FALSE(module.empty()) << "no params.spv among the seeds";
+    std::string oracle = oracleLocations(module.data(), module.size(), kScalarBudget);
     ASSERT_FALSE(oracleRejected(oracle)) << oracle;
     EXPECT_NE(oracle.find("Params/Range\t2/1\trange/hi\t20\tf32"), std::string::npos) << oracle;
-    check(module, /*rejectionFails=*/true);
+    check(module, /*strict=*/true);
+}
+
+// The 68 bytes on which the bytes target used to stop: a push constant variable of type `uint8_t` (invalid for Vulkan),
+// with result id 0. spvbind's header rejects it, and so does the oracle, where `spvbind --locations` lists one scalar:
+// SPIRV-Reflect describes the variable as a block without members, which the harness prints as `unsupported`, so the
+// two would disagree on every such module.
+TEST(Oracle, RejectsAPushConstantVariableThatIsNotAStruct) {
+    const std::string module = bytesOf({kMagic, 0x00010400, 0, 0x10000, 0,
+                                        0x00040015, 2, 8, 0,      // %2 = OpTypeInt 8 0
+                                        0x00040020, 21, 0, 2,     // %21 = OpTypePointer UniformConstant %2
+                                        0x0004003b, 21, 0, 9});   // %0 = OpVariable %21 PushConstant
+    EXPECT_EQ(oracleLocations(module.data(), module.size(), kScalarBudget),
+              "error: a push constant variable is not a struct");
+    auto r = reflectLocations(module.data(), module.size(), kScalarBudget);
+    EXPECT_TRUE(r.ok && r.text.find("unsupported") != std::string::npos) << r.text;
+    check(module, /*strict=*/true);
+}
+
+// A budget of exactly the number of scalars lists them all, on both sides; one less, and spvbind counts them instead
+// and SPIRV-Reflect stops at the budget and says so.
+TEST(Budget, IsExact) {
+    std::string module = example();
+    ASSERT_FALSE(module.empty()) << "no params.spv among the seeds";
+    std::string all = oracleLocations(module.data(), module.size(), UINT64_MAX);
+    const size_t n = sortedLines(all).size();
+    ASSERT_GT(n, 1u) << all;
+    EXPECT_EQ(oracleLocations(module.data(), module.size(), n), all);
+    EXPECT_EQ(oracleLocations(module.data(), module.size(), n - 1),
+              "skip: " + std::to_string(n) + " scalars, more than " + std::to_string(n - 1));
+    auto r = reflectLocations(module.data(), module.size(), n);
+    EXPECT_TRUE(r.ok && !r.overBudget) << r.text;
+    EXPECT_EQ(sortedLines(r.text), sortedLines(all));
+    r = reflectLocations(module.data(), module.size(), n - 1);
+    EXPECT_TRUE(r.ok && r.overBudget) << r.text;
+    EXPECT_EQ(sortedLines(r.text).size(), n - 1);
+}
+
+// A module of a few hundred bytes with billions of scalars, like the one with which the bytes target used to end its
+// runs (a block whose first member had become `float a[855834628]`): both sides stop at the budget, the module is
+// skipped, and it all takes well under the 10 s that --time_limit_per_input gives an input.
+TEST(Budget, HugeModulesAreSkippedPromptly) {
+    const auto start = std::chrono::steady_clock::now();
+    // S0 { float m0[255]; } and three more, each an array of 255 of the one before: 255^4 floats.
+    Interface huge{{}, 0, 0};
+    for (uint8_t i = 0; i < 4; ++i) huge.structs.push_back({{Member{uint8_t(i == 0 ? 0 : 76 + i - 1), 0, 255}}});
+    std::string module = encode(huge);
+    EXPECT_EQ(oracleLocations(module.data(), module.size(), kScalarBudget),
+              "skip: 4228250625 scalars, more than " + std::to_string(kScalarBudget));
+    auto r = reflectLocations(module.data(), module.size(), kScalarBudget);
+    EXPECT_TRUE(r.ok && r.overBudget) << r.text.substr(0, 1000);
+    check(module, /*strict=*/true);
+
+    // A float before the array, with the two offsets swapped: spvbind rejects the module, and SPIRV-Reflect alone is
+    // over the budget.
+    huge.structs.back().members.insert(huge.structs.back().members.begin(), Member{0, 0, 0});
+    huge.flags = kFlagSwapOffsets;
+    module = encode(huge);
+    std::string oracle = oracleLocations(module.data(), module.size(), kScalarBudget);
+    EXPECT_TRUE(oracleRejected(oracle)) << oracle;
+    r = reflectLocations(module.data(), module.size(), kScalarBudget);
+    EXPECT_TRUE(r.ok && r.overBudget) << r.text.substr(0, 1000);
+    check(module, /*strict=*/true);
+
+    const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(seconds.count(), 5.0);
 }
 
 }  // namespace

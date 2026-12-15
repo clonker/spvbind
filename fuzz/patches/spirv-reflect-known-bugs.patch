@@ -1,11 +1,56 @@
-Against SPIRV-Reflect 6002a58 (main, 2026-10-31). The array-of-matrices MatrixStride fix that used to be part of this
-patch is upstream since d1f2413 (#360).
+Against SPIRV-Reflect add6af0 (main, 2026-12-04), the revision fuzz/CMakeLists.txt fetches by default: move the pin
+and refresh this patch together. Guards against the crashes, the unbounded allocation, the hangs and the buffer
+overflows in fuzz/reproducers/: null checks in the cleanup after a failed parse and in OpSourceContinued, a depth limit
+in ParseType, member indices checked against the struct (and rejected on anything else), the functions ParseFunctions
+fills checked against the number it allocated, OpFunctionCall checked for the four words ParseFunction counts its
+arguments after, the members ParseDescriptorBlockVariable reads the names and decorations of checked against the node
+that has them (the null member names), the members ParseInterfaceVariable fills checked against the number it
+allocated (a duplicate struct id), null checks in GetRefBlkVar and on what it finds for an access chain into a push
+constant block (its asserts are not compiled into release builds), a limit on the steps FindAccessChainBaseVariable
+takes from an access chain to its variable (a cycle of them), and a limit of SPV_REFLECT_MAX_ARRAY_DIMS (32) on the
+array dimensions ParseType appends to a type's traits.array, which has room for no more. All but the last are on
+invalid SPIR-V only. The last is on valid SPIR-V too: a member of 33 or more nested arrays, which the unpatched
+SPIRV-Reflect writes past dims and spec_constant_op_ids for, and the patched one rejects (RANGE_EXCEEDED). The
+array-of-matrices MatrixStride fix that used to be part of this patch is upstream since d1f2413 (#360).
 
 diff --git a/spirv_reflect.c b/spirv_reflect.c
-index aafb567..4ed6d33 100644
+index 1ea3682..f38afe4 100644
 --- a/spirv_reflect.c
 +++ b/spirv_reflect.c
-@@ -695,16 +695,16 @@ static void DestroyParser(SpvReflectPrvParser* p_parser) {
+@@ -602,7 +602,13 @@ static uint32_t FindAccessChainBaseVariable(SpvReflectPrvParser* p_parser, SpvRe
+   if (IsNull(base_node)) {
+     return 0;
+   }
++  uint32_t steps = 0;
+   while ((base_node->op != SpvOpVariable) && (base_node->op != SpvOpUntypedVariableKHR)) {
++    // Each step goes through an access chain, so more steps than there are of them is a cycle, which would never end
++    // (invalid SPIR-V: an access chain whose base is a load of itself, through a duplicate result id)
++    if (steps++ == p_parser->access_chain_count) {
++      return (uint32_t)INVALID_VALUE;
++    }
+     switch (base_node->op) {
+       case SpvOpLoad: {
+         UNCHECKED_READU32(p_parser, base_node->word_offset + 3, base_id);
+@@ -638,10 +644,18 @@ static uint32_t FindAccessChainBaseVariable(SpvReflectPrvParser* p_parser, SpvRe
+ static SpvReflectBlockVariable* GetRefBlkVar(SpvReflectPrvParser* p_parser, SpvReflectPrvAccessChain* p_access_chain) {
+   uint32_t base_id = p_access_chain->base_id;
+   SpvReflectPrvNode* base_node = FindNode(p_parser, base_id);
++  // The asserts are not compiled into release builds, and in invalid SPIR-V any of them can fail (a base with no node:
++  // FindAccessChainBaseVariable returns 0 for none, which a variable with result id 0 matches); null for the caller
++  if (IsNull(base_node)) {
++    return NULL;
++  }
+   assert(base_node->op == SpvOpLoad);
+   UNCHECKED_READU32(p_parser, base_node->word_offset + 3, base_id);
+   SpvReflectPrvAccessChain* base_ac = FindAccessChain(p_parser, base_id);
+   assert(base_ac != 0);
++  if (IsNull(base_ac)) {
++    return NULL;
++  }
+   SpvReflectBlockVariable* base_var = base_ac->block_var;
+   assert(base_var != 0);
+   return base_var;
+@@ -696,16 +710,16 @@ static void DestroyParser(SpvReflectPrvParser* p_parser) {
        }
      }
  
@@ -26,7 +71,7 @@ index aafb567..4ed6d33 100644
        SafeFree(p_parser->access_chains[i].indexes);
      }
  
-@@ -846,6 +846,10 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
+@@ -847,6 +861,10 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
  
        case SpvOpSourceContinued: {
          const char* p_source = (const char*)(p_parser->spirv_code + p_node->word_offset + 1);
@@ -37,18 +82,42 @@ index aafb567..4ed6d33 100644
  
          const size_t source_len = strlen(p_source);
          const size_t embedded_source_len = strlen(p_parser->source_embedded);
-@@ -1496,6 +1500,10 @@ static SpvReflectResult ParseMemberCounts(SpvReflectPrvParser* p_parser) {
+@@ -1261,6 +1279,11 @@ static SpvReflectResult ParseFunction(SpvReflectPrvParser* p_parser, SpvReflectP
+         ++(p_func->parameter_count);
+       } break;
+       case SpvOpFunctionCall: {
++        // Four words before the arguments; with fewer, word_count - 4 wraps, the count comes out short, and the loop
++        // below writes past what it allocates
++        if (p_node->word_count < 4) {
++          return SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_INSTRUCTION;
++        }
+         p_func->accessed_variable_count += p_node->word_count - 4;
+         ++(p_func->callee_count);
+       } break;
+@@ -1436,6 +1459,11 @@ static SpvReflectResult ParseFunctions(SpvReflectPrvParser* p_parser) {
+         continue;
+       }
+ 
++      // ParseNodes counted one function per OpLabel after an OpFunction; a second OpFunction before that OpLabel
++      // (invalid SPIR-V) is one more here than there is room for
++      if (function_index >= p_parser->function_count) {
++        return SPV_REFLECT_RESULT_ERROR_COUNT_MISMATCH;
++      }
+       SpvReflectPrvFunction* p_function = &(p_parser->functions[function_index]);
+ 
+       SpvReflectResult result = ParseFunction(p_parser, p_node, p_function, i);
+@@ -1497,6 +1525,10 @@ static SpvReflectResult ParseMemberCounts(SpvReflectPrvParser* p_parser) {
        if (member_index == (uint32_t)INVALID_VALUE) {
          return SPV_REFLECT_RESULT_ERROR_RANGE_EXCEEDED;
        }
-+      // A struct has word_count - 2 members; an index past them would size the member arrays by it
-+      if (p_target_node->op == SpvOpTypeStruct && member_index >= p_target_node->word_count - 2) {
++      // A struct has word_count - 2 members, anything else none; an index past them would size the member arrays by it
++      if (p_target_node->op != SpvOpTypeStruct || member_index >= p_target_node->word_count - 2) {
 +        return SPV_REFLECT_RESULT_ERROR_RANGE_EXCEEDED;
 +      }
  
        p_target_node->member_count = Max(p_target_node->member_count, member_index + 1);
      }
-@@ -1916,9 +1924,27 @@ static SpvReflectResult EnumerateAllUniforms(SpvReflectShaderModule* p_module, s
+@@ -1917,9 +1949,27 @@ static SpvReflectResult EnumerateAllUniforms(SpvReflectShaderModule* p_module, s
    return SPV_REFLECT_RESULT_SUCCESS;
  }
  
@@ -76,7 +145,67 @@ index aafb567..4ed6d33 100644
    SpvReflectResult result = SPV_REFLECT_RESULT_SUCCESS;
  
    if (p_node->member_count > 0) {
-@@ -5114,7 +5140,8 @@ void spvReflectDestroyShaderModule(SpvReflectShaderModule* p_module) {
+@@ -1951,6 +2001,13 @@ static SpvReflectResult ParseType(SpvReflectPrvParser* p_parser, SpvReflectPrvNo
+     // Issue and fix here: https://github.com/chaoticbob/SPIRV-Reflect/issues/64
+     p_type->decoration_flags = ApplyDecorations(&p_node->decorations);
+ 
++    // Each array type descended through appends a dimension to traits.array, which has room for
++    // SPV_REFLECT_MAX_ARRAY_DIMS; more would write past dims and spec_constant_op_ids. An array of itself (invalid
++    // SPIR-V) gets there, but so do 33 nested arrays, which spirv-val accepts: this rejects those valid modules too
++    if ((p_node->op == SpvOpTypeArray || p_node->op == SpvOpTypeRuntimeArray) &&
++        p_type->traits.array.dims_count >= SPV_REFLECT_MAX_ARRAY_DIMS) {
++      return SPV_REFLECT_RESULT_ERROR_RANGE_EXCEEDED;
++    }
+     switch (p_node->op) {
+       default:
+         break;
+@@ -2820,6 +2877,12 @@ static SpvReflectResult ParseDescriptorBlockVariable(SpvReflectPrvParser* p_pars
+         continue;
+       }
+ 
++      // The members are p_type's, their names and decorations p_type_node's, sized by its own member count; in
++      // invalid SPIR-V (a duplicate result id, a vector of a pointer to a struct) that is not the node p_type was
++      // parsed from, and can have fewer
++      if (member_index >= p_type_node->member_count) {
++        return SPV_REFLECT_RESULT_ERROR_COUNT_MISMATCH;
++      }
+       p_member_var->name = p_type_node->member_names[member_index];
+       p_member_var->offset = p_type_node->member_decorations[member_index].offset.value;
+       p_member_var->decoration_flags = ApplyDecorations(&p_type_node->member_decorations[member_index]);
+@@ -3379,6 +3442,11 @@ static SpvReflectResult ParseInterfaceVariable(SpvReflectPrvParser* p_parser,
+   }
+ 
+   if (p_type->member_count > 0) {
++    // The members are p_type's, sized by its member count, but the loop below goes by p_type_node's; in invalid SPIR-V
++    // (a duplicate result id) that is not the node p_type was parsed from, and can have more
++    if (p_type_node->member_count > p_type->member_count) {
++      return SPV_REFLECT_RESULT_ERROR_COUNT_MISMATCH;
++    }
+     p_var->member_count = p_type->member_count;
+     p_var->members = (SpvReflectInterfaceVariable*)calloc(p_var->member_count, sizeof(*p_var->members));
+     if (IsNull(p_var->members)) {
+@@ -4587,11 +4655,19 @@ static SpvReflectResult ParsePushConstantBlocks(SpvReflectPrvParser* p_parser, S
+     for (uint32_t access_chain_index = 0; access_chain_index < p_parser->access_chain_count; ++access_chain_index) {
+       SpvReflectPrvAccessChain* p_access_chain = &(p_parser->access_chains[access_chain_index]);
+       // Skip any access chains that aren't touching this push constant block
+-      if (p_push_constant->spirv_id != FindAccessChainBaseVariable(p_parser, p_access_chain)) {
++      uint32_t base_variable = FindAccessChainBaseVariable(p_parser, p_access_chain);
++      if (base_variable == (uint32_t)INVALID_VALUE) {  // a cycle of access chains and loads
++        return SPV_REFLECT_RESULT_ERROR_SPIRV_RECURSION;
++      }
++      if (p_push_constant->spirv_id != base_variable) {
+         continue;
+       }
+       SpvReflectBlockVariable* p_var =
+           (p_access_chain->base_id == p_push_constant->spirv_id) ? p_push_constant : GetRefBlkVar(p_parser, p_access_chain);
++      // Null if the base is not a pointer loaded from the block (invalid SPIR-V: an integer loaded from it, say)
++      if (IsNull(p_var)) {
++        return SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_BLOCK_MEMBER_REFERENCE;
++      }
+       result = ParseDescriptorBlockVariableUsage(p_parser, p_module, p_access_chain, 0, (SpvOp)INVALID_VALUE, p_var);
+       if (result != SPV_REFLECT_RESULT_SUCCESS) {
+         return result;
+@@ -5115,7 +5191,8 @@ void spvReflectDestroyShaderModule(SpvReflectShaderModule* p_module) {
    // Entry points
    for (size_t i = 0; i < p_module->entry_point_count; ++i) {
      SpvReflectEntryPoint* p_entry = &p_module->entry_points[i];

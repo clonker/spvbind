@@ -49,6 +49,8 @@ jobs:
           tests/grammar.py spirv.core.grammar.json
       - name: Differential fuzzing of SPIRV-Reflect, briefly
         run: |
+          # SPIRV-Reflect at the revision pinned in fuzz/CMakeLists.txt, moved by hand with fuzz/patches (not by
+          # update-pins.yml).
           cmake -S fuzz -B fuzz/build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DSPVBIND_FUZZ_SANITIZE=ON
           cmake --build fuzz/build
           # Findings are SPIRV-Reflect's, not spvbind's, so they are uploaded rather than failing the build; only a

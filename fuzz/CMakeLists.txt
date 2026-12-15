@@ -7,13 +7,14 @@ cmake_minimum_required(VERSION 3.24)
 project(spvbind_fuzz C CXX)
 
 set(SPIRV_REFLECT_SOURCE_DIR "" CACHE PATH "A checkout of SPIRV-Reflect; fetched from GitHub if empty")
-set(SPIRV_REFLECT_GIT_TAG "main" CACHE STRING "The SPIRV-Reflect revision to fetch if SPIRV_REFLECT_SOURCE_DIR is empty")
+set(SPIRV_REFLECT_GIT_TAG "add6af02277f4dbe88319e90612cdc1721bf9815" CACHE STRING
+    "The SPIRV-Reflect commit, branch or tag to fetch if SPIRV_REFLECT_SOURCE_DIR is empty; the default (main of 2026-12-04) is the revision patches/spirv-reflect-known-bugs.patch is against")
 option(SPVBIND_FUZZ_SANITIZE "Build reflect_dump with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SPVBIND_FUZZTEST "Build spvbind_fuzz, the FuzzTest targets (fetches FuzzTest and its dependencies)" OFF)
 set(FUZZTEST_SOURCE_DIR "" CACHE PATH "A checkout of FuzzTest; fetched from GitHub if empty")
 set(FUZZTEST_GIT_TAG "2026-06-29" CACHE STRING "The FuzzTest revision to fetch if FUZZTEST_SOURCE_DIR is empty")
 option(SPVBIND_FUZZ_PATCH_SPIRV_REFLECT
-    "Apply patches/spirv-reflect-known-bugs.patch to the fetched SPIRV-Reflect, so that fuzzing gets past the known crashes and wrong results" OFF)
+    "Apply patches/spirv-reflect-known-bugs.patch to the fetched SPIRV-Reflect, so that fuzzing gets past the known crashes and hangs on invalid SPIR-V" OFF)
 find_program(SPVBIND_GLSLC glslc DOC "To compile the seed shaders in tests/accepted")
 
 include(FetchContent)
@@ -31,7 +32,8 @@ else()
     FetchContent_Declare(spirv_reflect
         GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Reflect
         GIT_TAG "${SPIRV_REFLECT_GIT_TAG}"
-        GIT_SHALLOW TRUE
+        # Not GIT_SHALLOW: a shallow clone has only the branch and tag tips, and the pinned commit stops being one
+        # when upstream moves on. The whole history is under 2 MB.
         SOURCE_SUBDIR does-not-exist  # only the sources are wanted, not SPIRV-Reflect's own CMake project
         ${patchCommand}
     )
